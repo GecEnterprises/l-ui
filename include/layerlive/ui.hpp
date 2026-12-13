@@ -247,6 +247,19 @@ struct TextFieldStyle {
     SDL_Color selection{74, 128, 124, 180};
     std::string placeholderText;
     int height = 0; // Zero fits the text and padding.
+    std::function<void()> onSubmit;
+};
+
+struct DialogStyle {
+    int width = 320;
+    int padding = 16;
+    int spacing = 10;
+    int borderWidth = 1;
+    SDL_Color backdrop{0, 0, 0, 175};
+    SDL_Color background{32, 41, 53, 255};
+    SDL_Color border{68, 83, 104, 255};
+    Alignment horizontalAlignment = Alignment::Center;
+    Alignment verticalAlignment = Alignment::Center;
 };
 
 struct TextAreaStyle {
@@ -355,6 +368,10 @@ public:
                           std::function<void(int)> onSelect, SegmentedControlStyle style = {});
     void SegmentedControl(std::string id, std::vector<std::string> options,
                           const MutableState<int>& selectedIndex, SegmentedControlStyle style = {});
+    // Modal overlay dialog centered over the window. Captures input and dims the background.
+    // onDismiss (optional) is invoked on Escape or clicking outside the dialog card.
+    void Dialog(std::string id, const Content& children, DialogStyle style = {},
+                std::function<void()> onDismiss = {});
 
 private:
     friend struct detail::CompositionAccess;

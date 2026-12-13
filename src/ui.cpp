@@ -160,8 +160,16 @@ struct LinearLayoutData {
     std::vector<Node> children;
 };
 
+struct DialogData {
+    std::string id;
+    DialogStyle style;
+    std::function<void()> onDismiss;
+    std::vector<Node> children;
+    SDL_FRect cardBounds{};
+};
+
 struct Node {
-    std::variant<Label, IconData, BitmapData, ViewportData, ButtonData, TextFieldData, TextAreaData, SliderData, DialData, SegmentedControlData, LinearLayoutData> content;
+    std::variant<Label, IconData, BitmapData, ViewportData, ButtonData, TextFieldData, TextAreaData, SliderData, DialData, SegmentedControlData, LinearLayoutData, DialogData> content;
     SDL_FPoint size{};
     SDL_FRect bounds{};
 };
@@ -197,6 +205,7 @@ using detail::BitmapData;
 using detail::BitmapSource;
 using detail::ButtonData;
 using detail::DialData;
+using detail::DialogData;
 using detail::IconData;
 using detail::Label;
 using detail::LinearLayoutData;
@@ -508,6 +517,23 @@ void Composer::SegmentedControl(std::string id, std::vector<std::string> options
 {
     SegmentedControl(std::move(id), std::move(options), selectedIndex.get(),
                      [selectedIndex](int next) { selectedIndex.set(next); }, style);
+}
+
+void Composer::Dialog(std::string id, const Content& children, DialogStyle style, std::function<void()> onDismiss)
+{
+    if (id.empty()) throw std::invalid_argument("Dialog requires an ID.");
+    if (style.width <= 0 || style.padding < 0 || style.spacing < 0 || style.borderWidth < 0) {
+        throw std::invalid_argument("Dialog width must be positive and padding/spacing/border must be nonnegative.");
+    }
+    const DialogStyle defaults;
+    if (detail::sameColor(style.background, defaults.background)) style.background = scheme_.surface;
+    if (detail::sameColor(style.border, defaults.border)) style.border = scheme_.outline;
+    DialogData data{std::move(id), style, std::move(onDismiss), {}, {}};
+    if (children) {
+        Composer nested(data.children, scheme_);
+        children(nested);
+    }
+    nodes_.push_back({std::move(data)});
 }
 
 namespace {
@@ -857,6 +883,9 @@ void measureWindowImages(std::vector<Node>& children, WindowSize size)
         } else if (auto* layout = std::get_if<LinearLayoutData>(&child.content)) {
             measureWindowImages(layout->children, size);
             child.size = linearSize(layout->children, layout->orientation, layout->style);
+        } else if (auto* dlg = std::get_if<DialogData>(&child.content)) {
+            measureWindowImages(dlg->children, size);
+            child.size = {0.0f, 0.0f};
         }
     }
 }
@@ -1482,6 +1511,12 @@ struct Window::Impl {
                     segHeight + 2.0f * pad,
                 };
                 interactiveNodes.push_back(&child);
+            } else if (auto* dlg = std::get_if<DialogData>(&child.content)) {
+                child.size = {0.0f, 0.0f};
+                std::vector<Node*> dialogFocusables;
+                prepare(dlg->children, dialogFocusables);
+                activeDialog = dlg;
+                activeDialogFocusables = std::move(dialogFocusables);
             } else {
                 auto& layout = std::get<LinearLayoutData>(child.content);
                 prepare(layout.children, interactiveNodes);
@@ -1509,9 +1544,15 @@ struct Window::Impl {
             else ++it;
         }
         std::vector<Node*> nextFocusables;
+        activeDialog = nullptr;
+        activeDialogFocusables.clear();
         prepare(next, nextFocusables);
         nodes.swap(next);
-        focusables.swap(nextFocusables);
+        if (activeDialog) {
+            focusables.swap(activeDialogFocusables);
+        } else {
+            focusables.swap(nextFocusables);
+        }
         dependencies.swap(reads);
 
         if (!findInteractive(focusables, focused)) focused.clear();
@@ -1545,6 +1586,27 @@ struct Window::Impl {
         redraw = true;
     }
 
+    void layoutDialogs(std::vector<Node>& list, WindowSize windowSize)
+    {
+        for (auto& child : list) {
+            if (auto* dlg = std::get_if<DialogData>(&child.content)) {
+                const LinearLayoutStyle bodyStyle{dlg->style.spacing, dlg->style.padding, Alignment::Center};
+                const auto contentSize = linearSize(dlg->children, Orientation::Vertical, bodyStyle);
+                const float cardW = std::min(static_cast<float>(std::max(1, windowSize.width - 16)),
+                                             std::max(static_cast<float>(dlg->style.width), contentSize.x));
+                const float cardH = std::min(static_cast<float>(std::max(1, windowSize.height - 16)),
+                                             contentSize.y);
+                const float cx = align(dlg->style.horizontalAlignment, static_cast<float>(windowSize.width), cardW);
+                const float cy = align(dlg->style.verticalAlignment, static_cast<float>(windowSize.height), cardH);
+                child.bounds = {0.0f, 0.0f, static_cast<float>(windowSize.width), static_cast<float>(windowSize.height)};
+                dlg->cardBounds = {SDL_floorf(cx), SDL_floorf(cy), SDL_ceilf(cardW), SDL_ceilf(cardH)};
+                placeLinear(dlg->children, Orientation::Vertical, bodyStyle, dlg->cardBounds);
+            } else if (auto* layout = std::get_if<LinearLayoutData>(&child.content)) {
+                layoutDialogs(layout->children, windowSize);
+            }
+        }
+    }
+
     void layout(WindowSize windowSize)
     {
         const LinearLayoutStyle root;
@@ -1553,6 +1615,7 @@ struct Window::Impl {
         const float x = align(options.horizontalAlignment, static_cast<float>(windowSize.width), size.x);
         const float y = align(options.verticalAlignment, static_cast<float>(windowSize.height), size.y);
         placeLinear(nodes, Orientation::Vertical, root, {x, y, size.x, size.y});
+        layoutDialogs(nodes, windowSize);
     }
 
     void color(SDL_Color value)
@@ -2089,8 +2152,41 @@ struct Window::Impl {
                 drawDial(*dial, child.bounds);
             } else if (const auto* seg = std::get_if<SegmentedControlData>(&child.content)) {
                 drawSegmentedControl(*seg, child.bounds);
+            } else if (std::holds_alternative<DialogData>(child.content)) {
+                // Painted in topmost overlay pass
             } else {
                 paint(std::get<LinearLayoutData>(child.content).children);
+            }
+        }
+    }
+
+    void paintDialogs(const std::vector<Node>& children)
+    {
+        for (const auto& child : children) {
+            if (const auto* dlg = std::get_if<DialogData>(&child.content)) {
+                check(SDL_SetRenderDrawBlendMode(renderer.get(), SDL_BLENDMODE_BLEND), "SDL_SetRenderDrawBlendMode");
+                if (dlg->style.backdrop.a != 0) {
+                    color(dlg->style.backdrop);
+                    check(SDL_RenderFillRect(renderer.get(), &child.bounds), "SDL_RenderFillRect (dialog backdrop)");
+                }
+                const auto card = pixelBounds(dlg->cardBounds);
+                if (dlg->style.background.a != 0) {
+                    color(dlg->style.background);
+                    check(SDL_RenderFillRect(renderer.get(), &card), "SDL_RenderFillRect (dialog background)");
+                }
+                if (dlg->style.border.a != 0 && dlg->style.borderWidth > 0) {
+                    color(dlg->style.border);
+                    for (int i = 0; i < dlg->style.borderWidth; ++i) {
+                        const auto inset = static_cast<float>(i);
+                        const SDL_FRect rect{card.x + inset, card.y + inset,
+                                             std::max(0.0f, card.w - 2.0f * inset),
+                                             std::max(0.0f, card.h - 2.0f * inset)};
+                        check(SDL_RenderRect(renderer.get(), &rect), "SDL_RenderRect (dialog border)");
+                    }
+                }
+                paint(dlg->children);
+            } else if (const auto* layout = std::get_if<LinearLayoutData>(&child.content)) {
+                paintDialogs(layout->children);
             }
         }
     }
@@ -2166,6 +2262,7 @@ struct Window::Impl {
         color(clearColor);
         check(SDL_RenderClear(renderer.get()), "SDL_RenderClear");
         paint(nodes);
+        paintDialogs(nodes);
         check(SDL_RenderPresent(renderer.get()), "SDL_RenderPresent");
         hasPresentedFrame = true;
         lastFrameStart = frameStart;
@@ -2804,6 +2901,10 @@ struct Window::Impl {
             handleTextInput(source.text.text);
             break;
         case SDL_EVENT_KEY_DOWN:
+            if (activeDialog && source.key.key == SDLK_ESCAPE && !source.key.repeat) {
+                if (auto dismiss = activeDialog->onDismiss) dismiss();
+                break;
+            }
             if (source.key.key == SDLK_TAB) {
                 if (!source.key.repeat) moveFocus((source.key.mod & SDL_KMOD_SHIFT) != 0);
             } else if (dialEditor) {
@@ -2812,7 +2913,14 @@ struct Window::Impl {
                 else handleTextKey(*dialEditor, source.key);
             } else if (auto* node = findInteractive(focusables, focused)) {
                 if (const auto* field = std::get_if<TextFieldData>(&node->content)) {
-                    handleTextKey(*field, source.key);
+                    if (!source.key.repeat &&
+                        (source.key.key == SDLK_RETURN || source.key.key == SDLK_KP_ENTER) &&
+                        field->style.onSubmit) {
+                        const auto submit = field->style.onSubmit;
+                        submit();
+                    } else {
+                        handleTextKey(*field, source.key);
+                    }
                 } else if (std::holds_alternative<TextAreaData>(node->content)) {
                     handleTextAreaKey(source.key);
                 } else if (std::holds_alternative<SliderData>(node->content)) {
@@ -2871,6 +2979,15 @@ struct Window::Impl {
             redraw = true;
         }
         if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+            if (activeDialog && event.button.button == SDL_BUTTON_LEFT) {
+                const SDL_FPoint pt{x, y};
+                const auto card = pixelBounds(activeDialog->cardBounds);
+                if (!SDL_PointInRectFloat(&pt, &card)) {
+                    if (auto dismiss = activeDialog->onDismiss) dismiss();
+                    redraw = true;
+                    return;
+                }
+            }
             auto* node = findInteractive(focusables, hit);
             const auto* field = node ? std::get_if<TextFieldData>(&node->content) : nullptr;
             const bool middle = event.button.button == SDL_BUTTON_MIDDLE;
@@ -3089,6 +3206,8 @@ struct Window::Impl {
     std::vector<CachedBitmap> bitmaps;
     std::vector<Node> nodes;
     std::vector<Node*> focusables;
+    DialogData* activeDialog = nullptr;
+    std::vector<Node*> activeDialogFocusables;
     std::vector<detail::Dependency> dependencies;
     Content content;
     MutableState<WindowSize> drawableSize{WindowSize{}};
