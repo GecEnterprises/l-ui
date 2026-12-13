@@ -1628,10 +1628,18 @@ struct Window::Impl {
     {
         if (!label.prepared) return;
         const auto size = label.prepared->size;
-        const float x = bounds.x + align(Alignment::Center, bounds.w, size.x);
-        const float y = bounds.y + align(Alignment::Center, bounds.h, size.y);
+        const float x = SDL_floorf(bounds.x + align(Alignment::Center, bounds.w, size.x));
+        const float y = SDL_floorf(bounds.y + align(Alignment::Center, bounds.h, size.y));
+        auto* text = label.prepared->text.get();
+        if (label.style.shadow.a != 0) {
+            check(TTF_SetTextColor(text, label.style.shadow.r, label.style.shadow.g,
+                                   label.style.shadow.b, label.style.shadow.a), "TTF_SetTextColor (shadow)");
+            check(TTF_DrawRendererText(text, x, y + 1.0f), "TTF_DrawRendererText (shadow)");
+            check(TTF_SetTextColor(text, label.style.color.r, label.style.color.g,
+                                   label.style.color.b, label.style.color.a), "TTF_SetTextColor (restore)");
+        }
         // Snap only the final glyph position so nested centers keep their half pixels.
-        check(TTF_DrawRendererText(label.prepared->text.get(), SDL_floorf(x), SDL_floorf(y)), "TTF_DrawRendererText");
+        check(TTF_DrawRendererText(text, x, y), "TTF_DrawRendererText");
     }
 
     void drawIcon(const SvgTexture& image, SDL_Color tint, SDL_FRect bounds)

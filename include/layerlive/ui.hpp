@@ -151,6 +151,7 @@ struct TextStyle {
     int letterSpacing = -1; // Pixels added to each glyph advance.
     bool monospaced = false;
     AssetView fontAsset{}; // Optional override. The bytes must outlive the window.
+    SDL_Color shadow{0, 0, 0, 0}; // Optional 1px vertical drop shadow when alpha > 0.
 };
 
 struct SvgIcon {
