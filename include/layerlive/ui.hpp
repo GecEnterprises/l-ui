@@ -133,16 +133,27 @@ struct ColorScheme {
     bool operator!=(const ColorScheme& other) const noexcept { return !(*this == other); }
 };
 
+struct LayoutSurface {
+    int minWidth = 0;
+    int minHeight = 0; // Columns distribute extra height after each row.
+    int cornerRadius = 0;
+    SDL_Color background{0, 0, 0, 0};
+    AssetView backgroundTexture{}; // Optional bitmap filling the surface bounds.
+    std::function<void(SDL_FRect)> onBounds;
+};
+
 struct LinearLayoutStyle {
     int spacing = 12;
     int padding = 0;
     Alignment crossAxisAlignment = Alignment::Center;
+    LayoutSurface surface{};
 };
 
 struct ColumnStyle {
     int spacing = 12;
     int padding = 0;
     Alignment horizontalAlignment = Alignment::Center;
+    LayoutSurface surface{};
 };
 
 struct TextStyle {
@@ -151,7 +162,17 @@ struct TextStyle {
     int letterSpacing = -1; // Pixels added to each glyph advance.
     bool monospaced = false;
     AssetView fontAsset{}; // Optional override. The bytes must outlive the window.
-    SDL_Color shadow{0, 0, 0, 0}; // Optional 1px vertical drop shadow when alpha > 0.
+    SDL_Color shadow{0, 0, 0, 0}; // Optional drop shadow color when alpha > 0.
+    SDL_FPoint shadowOffset{0.0f, 1.0f}; // Drop shadow offset in pixels.
+    float shadowBlur = 0.0f; // Soft shadow blur radius in pixels (0 = crisp).
+    SDL_Color gradientBottom{0, 0, 0, 0}; // Optional vertical gradient bottom color (top = color) when alpha > 0.
+    SDL_Color strokeColor{0, 0, 0, 0}; // Optional outer stroke color when strokeWidth > 0 and alpha > 0.
+    float strokeWidth = 0.0f; // Outer stroke thickness in pixels.
+    SDL_Color bevelHighlight{0, 0, 0, 0}; // Optional top-edge inner emboss highlight when alpha > 0.
+    SDL_Color bevelShadow{0, 0, 0, 0}; // Optional bottom-edge inner bevel shadow when alpha > 0.
+    SDL_Color glowColor{0, 0, 0, 0}; // Optional soft outer glow color when glowRadius > 0 and alpha > 0.
+    float glowRadius = 0.0f; // Outer glow blur radius in pixels.
+    bool metallic = false; // Multi-band chrome/brushed-metal reflection shader with diagonal specular sheen.
 };
 
 struct SvgIcon {
@@ -200,6 +221,13 @@ struct ViewportStyle {
     // Optional canvas dimensions for the current window size. By default the canvas matches the viewport.
     std::function<WindowSize(WindowSize)> canvasSizeForWindow;
     ContentScale contentScale = ContentScale::Stretch;
+    std::function<void(float, float)> onScroll;
+    // Normalized [0, 1] local pointer coordinates (u, v) on press (0), drag (1), release (2).
+    std::function<void(float u, float v, int phase)> onPointer;
+    bool horizontalCursor = false; // Show horizontal resize cursor on hover when true.
+    std::string scrollHint;
+    TextStyle scrollHintStyle{};
+    SDL_FPoint scrollPosition{}; // Normalized horizontal and vertical values.
 };
 
 using ViewportRender = std::function<SDL_Texture*(SDL_Renderer*, WindowSize)>;
@@ -217,6 +245,12 @@ struct ButtonStyle {
     SDL_Color focus{238, 248, 246, 255};
     SvgIcon leadingIcon;
     int iconSpacing = 8;
+    // Drop on the nearest member of this group. Defaults to the handle bounds.
+    std::string reorderGroup;
+    std::function<void(const std::string& targetId)> onReorder;
+    std::function<SDL_FRect()> reorderBounds;
+    int minHeight = 0; // Optional minimum button height in drawable pixels.
+    std::function<void()> onHover; // Invoked once when the pointer enters the button.
 };
 
 struct SegmentedControlStyle {
@@ -319,6 +353,18 @@ struct DialStyle {
     SDL_Color indicatorHovered{255, 255, 255, 255};
     SDL_Color focus{238, 248, 246, 255};
     int cellHeight = 36;            // Minimum height of a labeled dial.
+    int enumCount = 0;              // Two or more evenly spaced stops override step and show dots.
+    float spacingScale = 1.0f;      // Scales dial insets and label gaps for high/low DPI.
+    // Optional square bitmap with a 12 o'clock pointer. Replaces knob and needle.
+    // Keep the asset bytes alive for the lifetime of the window.
+    AssetView knobTexture{};
+    Uint8 knobOpacity = 255;
+    bool groundedShadow = false; // Static two-layer contact + ambient drop shadow beneath the knob.
+    int tickCount = 0;           // Optional crisp radial tick marks around the 270-degree sweep.
+    SDL_Color tickColor{0, 0, 0, 0};
+    float tickLength = 0.0f;     // Tick length in pixels (0 = auto from arcThickness/size).
+    bool clickToggle = false;    // Hybrid power-knob: clicking the knob toggles Off (minValue) / On (last active).
+    float clickToggleRestore = 36.0f; // Value restored on first click when toggled On from minValue.
 };
 
 class Composer;

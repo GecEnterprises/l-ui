@@ -400,7 +400,8 @@ Bitmap::CachedTexture* Bitmap::findClosestCached(int stepX, int stepY)
     return best;
 }
 
-bool Bitmap::draw(SDL_Renderer* renderer, const ImagePlacement& placement, ImageSampling sampling, bool deferBuild)
+bool Bitmap::draw(SDL_Renderer* renderer, const ImagePlacement& placement, ImageSampling sampling, bool deferBuild,
+                  double degrees, Uint8 opacity)
 {
     const auto& target = placement.destination;
     if (target.w <= 0 || target.h <= 0 || placement.source.w <= 0 || placement.source.h <= 0) return false;
@@ -434,7 +435,19 @@ bool Bitmap::draw(SDL_Renderer* renderer, const ImagePlacement& placement, Image
     const float yRatio = static_cast<float>(chosen->texture->h) / image.y;
     const auto& source = placement.source;
     const SDL_FRect scaledSource{source.x * xRatio, source.y * yRatio, source.w * xRatio, source.h * yRatio};
-    check(SDL_RenderTexture(renderer, chosen->texture.get(), &scaledSource, &target), "SDL_RenderTexture (bitmap)");
+    auto* texture = chosen->texture.get();
+    // Premultiplied pixels require matching RGB and alpha modulation.
+    if (opacity != 255) {
+        SDL_SetTextureColorMod(texture, opacity, opacity, opacity);
+        SDL_SetTextureAlphaMod(texture, opacity);
+    }
+    const bool rendered = SDL_RenderTextureRotated(renderer, texture, &scaledSource, &target,
+                                                   degrees, nullptr, SDL_FLIP_NONE);
+    if (opacity != 255) {
+        SDL_SetTextureColorMod(texture, 255, 255, 255);
+        SDL_SetTextureAlphaMod(texture, 255);
+    }
+    check(rendered, "SDL_RenderTextureRotated (bitmap)");
     return approximate;
 }
 

@@ -57,8 +57,110 @@ void observe(const std::shared_ptr<const Revision>& revision)
 
 struct PreparedText {
     Resource<TTF_Text, TTF_DestroyText> text;
+    Resource<SDL_Texture, SDL_DestroyTexture> shadedTexture;
+    SDL_FPoint shadedOffset{};
+    SDL_FPoint shadedSize{};
     SDL_FPoint size{};
 };
+
+bool hasAdvancedTextShading(const TextStyle& s) noexcept
+{
+    return (s.shadow.a != 0 && s.shadowBlur > 0.0f)
+        || s.gradientBottom.a != 0
+        || (s.strokeColor.a != 0 && s.strokeWidth > 0.0f)
+        || s.bevelHighlight.a != 0
+        || s.bevelShadow.a != 0
+        || (s.glowColor.a != 0 && s.glowRadius > 0.0f)
+        || s.metallic;
+}
+
+std::uint64_t textStyleShadingHash(const TextStyle& s) noexcept
+{
+    if (!hasAdvancedTextShading(s)) return 0;
+    std::uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](std::uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    auto mixColor = [&](SDL_Color c) {
+        mix((static_cast<std::uint64_t>(c.r) << 24) | (static_cast<std::uint64_t>(c.g) << 16)
+            | (static_cast<std::uint64_t>(c.b) << 8) | static_cast<std::uint64_t>(c.a));
+    };
+    auto mixFloat = [&](float f) {
+        mix(static_cast<std::uint64_t>(static_cast<std::int64_t>(std::lround(f * 100.0f))));
+    };
+    mixColor(s.shadow);
+    mixFloat(s.shadowOffset.x);
+    mixFloat(s.shadowOffset.y);
+    mixFloat(s.shadowBlur);
+    mixColor(s.gradientBottom);
+    mixColor(s.strokeColor);
+    mixFloat(s.strokeWidth);
+    mixColor(s.bevelHighlight);
+    mixColor(s.bevelShadow);
+    mixColor(s.glowColor);
+    mixFloat(s.glowRadius);
+    mix(s.metallic ? 1ULL : 0ULL);
+    return h == 0 ? 1 : h;
+}
+
+std::vector<float> blurAlphaField(const std::vector<float>& src, int w, int h, float radius)
+{
+    if (radius <= 0.15f) return src;
+    const int r = std::max(1, static_cast<int>(std::ceil(radius * 2.0f)));
+    const float sigma = std::max(0.4f, radius * 0.75f);
+    const float inv2Sigma2 = 1.0f / (2.0f * sigma * sigma);
+    std::vector<float> kernel(static_cast<std::size_t>(2 * r + 1));
+    float sum = 0.0f;
+    for (int i = -r; i <= r; ++i) {
+        const float wgt = std::exp(-(i * i) * inv2Sigma2);
+        kernel[static_cast<std::size_t>(i + r)] = wgt;
+        sum += wgt;
+    }
+    for (float& wgt : kernel) wgt /= sum;
+
+    std::vector<float> tmp(static_cast<std::size_t>(w * h), 0.0f);
+    for (int y = 0; y < h; ++y) {
+        const int row = y * w;
+        for (int x = 0; x < w; ++x) {
+            float acc = 0.0f;
+            for (int k = -r; k <= r; ++k) {
+                const int sx = std::clamp(x + k, 0, w - 1);
+                acc += src[static_cast<std::size_t>(row + sx)] * kernel[static_cast<std::size_t>(k + r)];
+            }
+            tmp[static_cast<std::size_t>(row + x)] = acc;
+        }
+    }
+    std::vector<float> dst(static_cast<std::size_t>(w * h), 0.0f);
+    for (int y = 0; y < h; ++y) {
+        const int row = y * w;
+        for (int x = 0; x < w; ++x) {
+            float acc = 0.0f;
+            for (int k = -r; k <= r; ++k) {
+                const int sy = std::clamp(y + k, 0, h - 1);
+                acc += tmp[static_cast<std::size_t>(sy * w + x)] * kernel[static_cast<std::size_t>(k + r)];
+            }
+            dst[static_cast<std::size_t>(row + x)] = acc;
+        }
+    }
+    return dst;
+}
+
+void compositeOver(std::vector<Uint8>& rgba, int w, int h, int x, int y,
+                   Uint8 r, Uint8 g, Uint8 b, float alpha) noexcept
+{
+    if (x < 0 || x >= w || y < 0 || y >= h || alpha <= 1e-4f) return;
+    const float a = std::clamp(alpha, 0.0f, 1.0f);
+    const std::size_t idx = static_cast<std::size_t>((y * w + x) * 4);
+    const float dstA = rgba[idx + 3] / 255.0f;
+    const float outA = a + dstA * (1.0f - a);
+    if (outA <= 1e-5f) return;
+    const float invOut = 1.0f / outA;
+    rgba[idx + 0] = static_cast<Uint8>(std::clamp((r * a + rgba[idx + 0] * dstA * (1.0f - a)) * invOut, 0.0f, 255.0f));
+    rgba[idx + 1] = static_cast<Uint8>(std::clamp((g * a + rgba[idx + 1] * dstA * (1.0f - a)) * invOut, 0.0f, 255.0f));
+    rgba[idx + 2] = static_cast<Uint8>(std::clamp((b * a + rgba[idx + 2] * dstA * (1.0f - a)) * invOut, 0.0f, 255.0f));
+    rgba[idx + 3] = static_cast<Uint8>(std::clamp(outA * 255.0f, 0.0f, 255.0f));
+}
 
 struct Label {
     std::string value;
@@ -88,6 +190,7 @@ struct ViewportData {
     std::string id;
     ViewportRender render;
     ViewportStyle style;
+    Label hint;
 };
 
 struct ButtonData {
@@ -143,6 +246,7 @@ struct DialData {
     DialStyle style;
     Label label;
     Label valueLabel;
+    std::shared_ptr<Bitmap> knobTexture{};
 };
 
 struct SegmentedControlData {
@@ -158,6 +262,7 @@ struct LinearLayoutData {
     Orientation orientation;
     LinearLayoutStyle style;
     std::vector<Node> children;
+    std::shared_ptr<Bitmap> surfaceTexture;
 };
 
 struct DialogData {
@@ -222,7 +327,7 @@ using detail::check;
 
 void Composer::Column(ColumnStyle style, const Content& children)
 {
-    LinearLayout(Orientation::Vertical, {style.spacing, style.padding, style.horizontalAlignment}, children);
+    LinearLayout(Orientation::Vertical, {style.spacing, style.padding, style.horizontalAlignment, std::move(style.surface)}, children);
 }
 
 void Composer::Row(LinearLayoutStyle style, const Content& children)
@@ -275,13 +380,14 @@ void Composer::Viewport(std::string id, ViewportRender render, ViewportStyle sty
         throw std::invalid_argument("Viewport requires positive width and height or a sizeForWindow callback.");
     }
     if (scheme_.outlineless) style.border = {0, 0, 0, 0};
-    nodes_.push_back({ViewportData{std::move(id), std::move(render), std::move(style)}});
+    Label hint{style.scrollHint, style.scrollHintStyle, {}};
+    nodes_.push_back({ViewportData{std::move(id), std::move(render), std::move(style), std::move(hint)}});
 }
 
 void Composer::Button(std::string id, std::string label, std::function<void()> onClick, ButtonStyle style)
 {
     if (id.empty() || !onClick) throw std::invalid_argument("Button requires an ID and a click handler.");
-    if (style.horizontalPadding < 0 || style.verticalPadding < 0 || style.minWidth < 0 ||
+    if (style.horizontalPadding < 0 || style.verticalPadding < 0 || style.minWidth < 0 || style.minHeight < 0 ||
         style.iconSpacing < 0 || style.borderWidth < 0) {
         throw std::invalid_argument("Button padding, border width, icon spacing, and minimum width must be nonnegative.");
     }
@@ -436,8 +542,13 @@ void Composer::Dial(std::string id, float value, float minValue, float maxValue,
     if (id.empty() || !onValueChange) throw std::invalid_argument("Dial requires an ID and a change handler.");
     if (!(maxValue > minValue)) throw std::invalid_argument("Dial maxValue must be greater than minValue.");
     if (style.size <= 0 || style.cellHeight <= 0 || style.cellWidth < 0 || style.arcThickness <= 0 || style.step < 0.0f ||
-        style.dragSensitivity <= 0.0f || style.fineMultiplier <= 0.0f) {
+        style.dragSensitivity <= 0.0f || style.fineMultiplier <= 0.0f || style.spacingScale <= 0.0f) {
         throw std::invalid_argument("Dial dimensions and sensitivity must be positive and step nonnegative.");
+    }
+    if (style.enumCount >= 2) {
+        style.step = (maxValue - minValue) / (style.enumCount - 1);
+        const float index = std::round((std::clamp(value, minValue, maxValue) - minValue) / style.step);
+        value = minValue + index * style.step;
     }
     const DialStyle defaults;
     if (detail::sameColor(style.labelStyle.color, defaults.labelStyle.color)) {
@@ -883,6 +994,8 @@ void measureWindowImages(std::vector<Node>& children, WindowSize size)
         } else if (auto* layout = std::get_if<LinearLayoutData>(&child.content)) {
             measureWindowImages(layout->children, size);
             child.size = linearSize(layout->children, layout->orientation, layout->style);
+            child.size.x = std::max(child.size.x, static_cast<float>(layout->style.surface.minWidth));
+            child.size.y = std::max(child.size.y, static_cast<float>(layout->style.surface.minHeight));
         } else if (auto* dlg = std::get_if<DialogData>(&child.content)) {
             measureWindowImages(dlg->children, size);
             child.size = {0.0f, 0.0f};
@@ -896,6 +1009,12 @@ void placeLinear(std::vector<Node>& children, Orientation orientation, const Lin
     const float padding = static_cast<float>(style.padding);
     const auto origin = orient({bounds.x, bounds.y}, orientation);
     const float crossSpace = orient({bounds.w, bounds.h}, orientation).y - 2.0f * padding;
+    if (style.surface.onBounds) style.surface.onBounds(bounds);
+    float extra = 0;
+    if (orientation == Orientation::Vertical && style.surface.minHeight > 0 && !children.empty()) {
+        const float natural = linearSize(children, orientation, style).y;
+        extra = std::max(0.0f, bounds.h - natural) / static_cast<float>(children.size());
+    }
     float along = origin.x + padding;
     for (auto& child : children) {
         const auto size = orient(child.size, orientation);
@@ -905,7 +1024,7 @@ void placeLinear(std::vector<Node>& children, Orientation orientation, const Lin
         if (auto* layout = std::get_if<LinearLayoutData>(&child.content)) {
             placeLinear(layout->children, layout->orientation, layout->style, child.bounds);
         }
-        along += size.x + static_cast<float>(style.spacing);
+        along += size.x + static_cast<float>(style.spacing) + extra;
     }
 }
 
@@ -1172,6 +1291,7 @@ constexpr float kDialTextGap = 8.0f;
 
 const std::string& interactiveId(const Node& node)
 {
+    if (const auto* viewport = std::get_if<ViewportData>(&node.content)) return viewport->id;
     if (const auto* button = std::get_if<ButtonData>(&node.content)) return button->id;
     if (const auto* field = std::get_if<TextFieldData>(&node.content)) return field->id;
     if (const auto* area = std::get_if<TextAreaData>(&node.content)) return area->id;
@@ -1213,6 +1333,8 @@ struct Window::Impl {
         windowId = SDL_GetWindowID(window.get());
         check(windowId != 0, "SDL_GetWindowID");
         scrubHoverCursor.reset(SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_NS_RESIZE));
+        scrollHoverCursor.reset(SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_MOVE));
+        ewHoverCursor.reset(SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_EW_RESIZE));
         const char* driver = options.rendererDriver.empty() ? (embedded ? "direct3d11" : nullptr)
                                                            : options.rendererDriver.c_str();
         renderer.reset(SDL_CreateRenderer(window.get(), driver));
@@ -1249,19 +1371,25 @@ struct Window::Impl {
 
     void restoreHoverCursor()
     {
-        if (scrubHoverCursor && SDL_GetCursor() == scrubHoverCursor.get()) {
+        auto* current = SDL_GetCursor();
+        if ((scrubHoverCursor && current == scrubHoverCursor.get()) ||
+            (scrollHoverCursor && current == scrollHoverCursor.get()) ||
+            (ewHoverCursor && current == ewHoverCursor.get())) {
             SDL_SetCursor(SDL_GetDefaultCursor());
         }
     }
 
     void syncHoverCursor()
     {
-        if (!scrubHoverCursor) return;
         const auto* node = findInteractive(focusables, hovered);
         const auto* field = node ? std::get_if<TextFieldData>(&node->content) : nullptr;
-        const bool overScrubbable = node && (std::holds_alternative<DialData>(node->content) ||
-                                           (field && field->integerRange));
-        if (overScrubbable) {
+        const auto* viewport = node ? std::get_if<ViewportData>(&node->content) : nullptr;
+        if (viewport && viewport->style.onPointer && viewport->style.horizontalCursor && ewHoverCursor) {
+            if (SDL_GetCursor() != ewHoverCursor.get()) SDL_SetCursor(ewHoverCursor.get());
+        } else if (viewport && (viewport->style.onScroll || viewport->style.onPointer) && scrollHoverCursor) {
+            if (SDL_GetCursor() != scrollHoverCursor.get()) SDL_SetCursor(scrollHoverCursor.get());
+        } else if (node && scrubHoverCursor &&
+                   (std::holds_alternative<DialData>(node->content) || (field && field->integerRange))) {
             if (SDL_GetCursor() != scrubHoverCursor.get()) SDL_SetCursor(scrubHoverCursor.get());
         } else {
             restoreHoverCursor();
@@ -1326,8 +1454,9 @@ struct Window::Impl {
         if (label.value.empty()) return;
 
         const auto color = label.style.color;
+        const auto shadeHash = detail::textStyleShadingHash(label.style);
         auto& cached = labels[{label.value, fontKey(label.style),
-                               color.r, color.g, color.b, color.a}];
+                               color.r, color.g, color.b, color.a, shadeHash}];
         if (auto prepared = cached.lock()) {
             label.prepared = std::move(prepared);
             return;
@@ -1335,14 +1464,205 @@ struct Window::Impl {
 
         auto* font = getFont(label.style);
         auto prepared = std::make_shared<PreparedText>();
-        prepared->text.reset(TTF_CreateText(textEngine.get(), font,
-                                            label.value.data(), label.value.size()));
-        check(prepared->text != nullptr, "TTF_CreateText");
-        check(TTF_SetTextColor(prepared->text.get(), color.r, color.g, color.b, color.a), "TTF_SetTextColor");
-        int width = 0;
-        int height = 0;
-        check(TTF_GetTextSize(prepared->text.get(), &width, &height), "TTF_GetTextSize");
-        prepared->size = {static_cast<float>(width), static_cast<float>(height)};
+        if (shadeHash != 0) {
+            const Resource<SDL_Surface, SDL_DestroySurface> raw(
+                TTF_RenderText_Blended(font, label.value.data(), label.value.size(), {255, 255, 255, 255}));
+            check(raw != nullptr, "TTF_RenderText_Blended");
+            const Resource<SDL_Surface, SDL_DestroySurface> surf(
+                SDL_ConvertSurface(raw.get(), SDL_PIXELFORMAT_RGBA32));
+            check(surf != nullptr, "SDL_ConvertSurface (shaded text)");
+
+            const int sw = surf->w;
+            const int sh = surf->h;
+            const auto& s = label.style;
+            const float padGlow = s.glowColor.a != 0 ? std::ceil(s.glowRadius * 2.2f) : 0.0f;
+            const float padShadow = s.shadow.a != 0
+                ? std::ceil(s.shadowBlur * 2.2f + std::max(std::abs(s.shadowOffset.x), std::abs(s.shadowOffset.y)))
+                : 0.0f;
+            const float padStroke = s.strokeColor.a != 0 ? std::ceil(s.strokeWidth + 1.0f) : 0.0f;
+            const int pad = std::max(2, static_cast<int>(std::max({padGlow, padShadow, padStroke})) + 1);
+            const int w = sw + 2 * pad;
+            const int h = sh + 2 * pad;
+
+            std::vector<float> mask(static_cast<std::size_t>(w * h), 0.0f);
+            int minY = h - 1;
+            int maxY = 0;
+            check(SDL_LockSurface(surf.get()), "SDL_LockSurface (shaded text)");
+            for (int y = 0; y < sh; ++y) {
+                const auto* rowPtr = static_cast<const Uint8*>(surf->pixels) + static_cast<std::size_t>(y) * surf->pitch;
+                for (int x = 0; x < sw; ++x) {
+                    const float a = rowPtr[x * 4 + 3] / 255.0f;
+                    if (a > 0.02f) {
+                        if (y + pad < minY) minY = y + pad;
+                        if (y + pad > maxY) maxY = y + pad;
+                    }
+                    mask[static_cast<std::size_t>((y + pad) * w + (x + pad))] = a;
+                }
+            }
+            SDL_UnlockSurface(surf.get());
+            if (maxY <= minY) {
+                minY = pad;
+                maxY = pad + std::max(1, sh - 1);
+            }
+
+            std::vector<Uint8> rgba(static_cast<std::size_t>(w * h * 4), 0);
+
+            // 1. Soft outer glow / LED bloom
+            if (s.glowColor.a != 0 && s.glowRadius > 0.0f) {
+                const auto glowField = detail::blurAlphaField(mask, w, h, s.glowRadius);
+                const float gA = s.glowColor.a / 255.0f;
+                for (int y = 0; y < h; ++y) {
+                    for (int x = 0; x < w; ++x) {
+                        const float v = std::min(1.0f, glowField[static_cast<std::size_t>(y * w + x)] * 1.45f);
+                        if (v > 0.002f) detail::compositeOver(rgba, w, h, x, y, s.glowColor.r, s.glowColor.g, s.glowColor.b, v * gA);
+                    }
+                }
+            }
+
+            // 2. Drop shadow (offset + optional blur)
+            if (s.shadow.a != 0) {
+                const auto shadowField = s.shadowBlur > 0.0f ? detail::blurAlphaField(mask, w, h, s.shadowBlur) : mask;
+                const int ox = static_cast<int>(std::lround(s.shadowOffset.x));
+                const int oy = static_cast<int>(std::lround(s.shadowOffset.y));
+                const float sA = s.shadow.a / 255.0f;
+                for (int y = 0; y < h; ++y) {
+                    const int sy = y - oy;
+                    if (sy < 0 || sy >= h) continue;
+                    for (int x = 0; x < w; ++x) {
+                        const int sx = x - ox;
+                        if (sx < 0 || sx >= w) continue;
+                        const float v = shadowField[static_cast<std::size_t>(sy * w + sx)];
+                        if (v > 0.002f) detail::compositeOver(rgba, w, h, x, y, s.shadow.r, s.shadow.g, s.shadow.b, v * sA);
+                    }
+                }
+            }
+
+            // 3. Outer stroke / outline
+            if (s.strokeColor.a != 0 && s.strokeWidth > 0.0f) {
+                const int rad = std::max(1, static_cast<int>(std::ceil(s.strokeWidth)));
+                const float stA = s.strokeColor.a / 255.0f;
+                for (int y = 0; y < h; ++y) {
+                    for (int x = 0; x < w; ++x) {
+                        float best = 0.0f;
+                        for (int dy = -rad; dy <= rad; ++dy) {
+                            const int ny = y + dy;
+                            if (ny < 0 || ny >= h) continue;
+                            for (int dx = -rad; dx <= rad; ++dx) {
+                                const int nx = x + dx;
+                                if (nx < 0 || nx >= w) continue;
+                                const float dist = std::sqrt(static_cast<float>(dx * dx + dy * dy));
+                                const float cov = std::clamp(s.strokeWidth + 0.55f - dist, 0.0f, 1.0f);
+                                if (cov <= 0.0f) continue;
+                                best = std::max(best, mask[static_cast<std::size_t>(ny * w + nx)] * cov);
+                            }
+                        }
+                        if (best > 0.002f) detail::compositeOver(rgba, w, h, x, y, s.strokeColor.r, s.strokeColor.g, s.strokeColor.b, best * stA);
+                    }
+                }
+            }
+
+            // 4. Main glyph fill (solid, vertical gradient, or multi-band chrome metallic shader) + 3D inner bevel
+            const bool hasGrad = s.gradientBottom.a != 0;
+            const float spanY = static_cast<float>(std::max(1, maxY - minY));
+            const float spanX = static_cast<float>(std::max(1, sw));
+            const float fillA = s.color.a / 255.0f;
+            const float bhA = s.bevelHighlight.a / 255.0f;
+            const float bsA = s.bevelShadow.a / 255.0f;
+            auto lerpC = [](float a, float b, float t) noexcept { return a + (b - a) * std::clamp(t, 0.0f, 1.0f); };
+            for (int y = 0; y < h; ++y) {
+                const float t = std::clamp((static_cast<float>(y) - static_cast<float>(minY)) / spanY, 0.0f, 1.0f);
+                float baseR = hasGrad ? lerpC(s.color.r, s.gradientBottom.r, t) : static_cast<float>(s.color.r);
+                float baseG = hasGrad ? lerpC(s.color.g, s.gradientBottom.g, t) : static_cast<float>(s.color.g);
+                float baseB = hasGrad ? lerpC(s.color.b, s.gradientBottom.b, t) : static_cast<float>(s.color.b);
+                if (s.metallic) {
+                    // 5-stop liquid-chrome / machined steel horizon reflection curve:
+                    // bright sky top -> white specular crest -> sharp dark steel horizon -> luminous lower bounce -> deep metallic base
+                    const float topR = static_cast<float>(s.color.r), topG = static_cast<float>(s.color.g), topB = static_cast<float>(s.color.b);
+                    const float botR = hasGrad ? static_cast<float>(s.gradientBottom.r) : topR * 0.55f;
+                    const float botG = hasGrad ? static_cast<float>(s.gradientBottom.g) : topG * 0.55f;
+                    const float botB = hasGrad ? static_cast<float>(s.gradientBottom.b) : topB * 0.62f;
+                    const float darkR = botR * 0.24f, darkG = botG * 0.22f, darkB = botB * 0.30f;
+                    const float crestR = std::min(255.0f, topR * 1.12f + 22.0f);
+                    const float crestG = std::min(255.0f, topG * 1.12f + 22.0f);
+                    const float crestB = std::min(255.0f, topB * 1.12f + 24.0f);
+                    if (t < 0.34f) {
+                        const float u = t / 0.34f;
+                        baseR = lerpC(topR * 0.88f, crestR, u);
+                        baseG = lerpC(topG * 0.88f, crestG, u);
+                        baseB = lerpC(topB * 0.92f, crestB, u);
+                    } else if (t < 0.48f) {
+                        // Sharp chrome horizon dip
+                        const float u = (t - 0.34f) / 0.14f;
+                        const float sCurve = u * u * (3.0f - 2.0f * u);
+                        baseR = lerpC(crestR, darkR, sCurve);
+                        baseG = lerpC(crestG, darkG, sCurve);
+                        baseB = lerpC(crestB, darkB, sCurve);
+                    } else if (t < 0.76f) {
+                        // Luminous brushed-metal lower reflection bounce
+                        const float u = (t - 0.48f) / 0.28f;
+                        const float bounce = std::sin(u * 3.14159265f * 0.65f);
+                        baseR = lerpC(darkR, botR * 1.12f + 16.0f, bounce);
+                        baseG = lerpC(darkG, botG * 1.12f + 16.0f, bounce);
+                        baseB = lerpC(darkB, botB * 1.16f + 20.0f, bounce);
+                    } else {
+                        // Deep metallic base edge
+                        const float u = (t - 0.76f) / 0.24f;
+                        baseR = lerpC(botR * 1.05f, darkR * 1.45f, u);
+                        baseG = lerpC(botG * 1.05f, darkG * 1.45f, u);
+                        baseB = lerpC(botB * 1.08f, darkB * 1.55f, u);
+                    }
+                }
+                for (int x = 0; x < w; ++x) {
+                    const float m = mask[static_cast<std::size_t>(y * w + x)];
+                    if (m <= 0.002f) continue;
+                    float pr = baseR, pg = baseG, pb = baseB;
+                    if (s.metallic) {
+                        // Subtle diagonal anisotropic brushed-metal specular glints + micro grain
+                        const float nx = static_cast<float>(x - pad) / spanX;
+                        const float diag = std::sin((nx * 5.5f + t * 1.4f) * 3.14159265f);
+                        const float glint = std::pow(std::max(0.0f, diag), 4.0f) * 34.0f;
+                        const float brush = ((y & 1) == 0 ? 5.0f : -5.0f);
+                        pr = std::clamp(pr + glint + brush, 0.0f, 255.0f);
+                        pg = std::clamp(pg + glint + brush, 0.0f, 255.0f);
+                        pb = std::clamp(pb + glint * 1.06f + brush, 0.0f, 255.0f);
+                    }
+                    const Uint8 fr = static_cast<Uint8>(std::lround(std::clamp(pr, 0.0f, 255.0f)));
+                    const Uint8 fg = static_cast<Uint8>(std::lround(std::clamp(pg, 0.0f, 255.0f)));
+                    const Uint8 fb = static_cast<Uint8>(std::lround(std::clamp(pb, 0.0f, 255.0f)));
+                    detail::compositeOver(rgba, w, h, x, y, fr, fg, fb, m * fillA);
+                    if (bhA > 0.0f && y > 0) {
+                        const float up = mask[static_cast<std::size_t>((y - 1) * w + x)];
+                        const float left = x > 0 ? mask[static_cast<std::size_t>(y * w + (x - 1))] : 0.0f;
+                        const float edge = std::clamp(std::max(m - up, (m - left) * 0.55f), 0.0f, 1.0f);
+                        if (edge > 0.02f) detail::compositeOver(rgba, w, h, x, y, s.bevelHighlight.r, s.bevelHighlight.g, s.bevelHighlight.b, edge * m * bhA);
+                    }
+                    if (bsA > 0.0f && y + 1 < h) {
+                        const float dn = mask[static_cast<std::size_t>((y + 1) * w + x)];
+                        const float right = x + 1 < w ? mask[static_cast<std::size_t>(y * w + (x + 1))] : 0.0f;
+                        const float edge = std::clamp(std::max(m - dn, (m - right) * 0.55f), 0.0f, 1.0f);
+                        if (edge > 0.02f) detail::compositeOver(rgba, w, h, x, y, s.bevelShadow.r, s.bevelShadow.g, s.bevelShadow.b, edge * m * bsA);
+                    }
+                }
+            }
+
+            prepared->shadedTexture.reset(
+                SDL_CreateTexture(renderer.get(), SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, w, h));
+            check(prepared->shadedTexture != nullptr, "SDL_CreateTexture (shaded text)");
+            check(SDL_SetTextureBlendMode(prepared->shadedTexture.get(), SDL_BLENDMODE_BLEND), "SDL_SetTextureBlendMode (shaded text)");
+            check(SDL_UpdateTexture(prepared->shadedTexture.get(), nullptr, rgba.data(), w * 4), "SDL_UpdateTexture (shaded text)");
+            prepared->shadedOffset = {-static_cast<float>(pad), -static_cast<float>(pad)};
+            prepared->shadedSize = {static_cast<float>(w), static_cast<float>(h)};
+            prepared->size = {static_cast<float>(sw), static_cast<float>(sh)};
+        } else {
+            prepared->text.reset(TTF_CreateText(textEngine.get(), font,
+                                                label.value.data(), label.value.size()));
+            check(prepared->text != nullptr, "TTF_CreateText");
+            check(TTF_SetTextColor(prepared->text.get(), color.r, color.g, color.b, color.a), "TTF_SetTextColor");
+            int width = 0;
+            int height = 0;
+            check(TTF_GetTextSize(prepared->text.get(), &width, &height), "TTF_GetTextSize");
+            prepared->size = {static_cast<float>(width), static_cast<float>(height)};
+        }
         cached = prepared;
         label.prepared = std::move(prepared);
     }
@@ -1360,16 +1680,25 @@ struct Window::Impl {
         }
 
         const Resource<SDL_IOStream, SDL_CloseIO> stream(icon.asset.openIO());
-        check(stream != nullptr, "Open SVG icon stream");
+        check(stream != nullptr, "Open icon stream");
+        const auto* bytes = static_cast<const unsigned char*>(icon.asset.data);
+        const bool isPng = bytes != nullptr && icon.asset.size >= 4
+            && bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G';
         const Resource<SDL_Surface, SDL_DestroySurface> surface(
-            IMG_LoadSizedSVG_IO(stream.get(), icon.size, icon.size));
-        check(surface != nullptr, "IMG_LoadSizedSVG_IO");
+            isPng ? IMG_Load_IO(stream.get(), false)
+                  : IMG_LoadSizedSVG_IO(stream.get(), icon.size, icon.size));
+        check(surface != nullptr, isPng ? "IMG_Load_IO (PNG icon)" : "IMG_LoadSizedSVG_IO");
 
         auto image = std::make_shared<SvgTexture>();
         image->texture.reset(SDL_CreateTextureFromSurface(renderer.get(), surface.get()));
-        check(image->texture != nullptr, "SDL_CreateTextureFromSurface (SVG icon)");
+        check(image->texture != nullptr, "SDL_CreateTextureFromSurface (icon)");
         check(SDL_SetTextureBlendMode(image->texture.get(), SDL_BLENDMODE_BLEND), "SDL_SetTextureBlendMode");
-        image->size = {static_cast<float>(surface->w), static_cast<float>(surface->h)};
+        if (isPng) {
+            SDL_SetTextureScaleMode(image->texture.get(), SDL_SCALEMODE_LINEAR);
+            image->size = {static_cast<float>(icon.size), static_cast<float>(icon.size)};
+        } else {
+            image->size = {static_cast<float>(surface->w), static_cast<float>(surface->h)};
+        }
         icons.push_back({icon.asset, icon.size, image});
         return image;
     }
@@ -1403,7 +1732,13 @@ struct Window::Impl {
                 if (!image->style.sizeForWindow) {
                     child.size = detail::imageSize(image->bitmap->size(), {image->style.width, image->style.height});
                 }
-            } else if (const auto* viewport = std::get_if<ViewportData>(&child.content)) {
+            } else if (auto* viewport = std::get_if<ViewportData>(&child.content)) {
+                if (viewport->style.onScroll || viewport->style.onPointer) {
+                    if (findInteractive(interactiveNodes, viewport->id))
+                        throw std::invalid_argument("Duplicate interactive ID: " + viewport->id);
+                    prepareLabel(viewport->hint);
+                    interactiveNodes.push_back(&child);
+                }
                 if (!viewport->style.sizeForWindow) {
                     child.size = {static_cast<float>(viewport->style.width),
                                   static_cast<float>(viewport->style.height)};
@@ -1418,7 +1753,8 @@ struct Window::Impl {
                 child.size = {
                     std::max(static_cast<float>(button->style.minWidth),
                              contentSize.x + 2.0f * static_cast<float>(button->style.horizontalPadding)),
-                    contentSize.y + 2.0f * static_cast<float>(button->style.verticalPadding),
+                    std::max(static_cast<float>(button->style.minHeight),
+                             contentSize.y + 2.0f * static_cast<float>(button->style.verticalPadding)),
                 };
                 interactiveNodes.push_back(&child);
             } else if (auto* field = std::get_if<TextFieldData>(&child.content)) {
@@ -1472,6 +1808,7 @@ struct Window::Impl {
                 };
                 interactiveNodes.push_back(&child);
             } else if (auto* dial = std::get_if<DialData>(&child.content)) {
+                if (dial->style.knobTexture) dial->knobTexture = loadBitmap(dial->style.knobTexture);
                 if (findInteractive(interactiveNodes, dial->id)) {
                     throw std::invalid_argument("Duplicate interactive ID: " + dial->id);
                 }
@@ -1483,12 +1820,13 @@ struct Window::Impl {
                     child.size = {d, d};
                 } else {
                     const float textColW = std::max(dial->label.size().x, dial->valueLabel.size().x);
-                    const float autoW = d + textColW + 20.0f;
+                    const float spacing = dial->style.spacingScale;
+                    const float autoW = d + textColW + 20.0f * spacing;
                     const float totalW = dial->style.cellWidth > 0
                         ? static_cast<float>(dial->style.cellWidth)
                         : autoW;
-                    const float textColH = dial->label.size().y + dial->valueLabel.size().y + 5.0f;
-                    const float totalH = std::max({d + 6.0f, textColH, static_cast<float>(dial->style.cellHeight)});
+                    const float textColH = dial->label.size().y + dial->valueLabel.size().y + 5.0f * spacing;
+                    const float totalH = std::max({d + 6.0f * spacing, textColH, static_cast<float>(dial->style.cellHeight)});
                     child.size = {SDL_ceilf(totalW), SDL_ceilf(totalH)};
                 }
                 interactiveNodes.push_back(&child);
@@ -1519,6 +1857,9 @@ struct Window::Impl {
                 activeDialogFocusables = std::move(dialogFocusables);
             } else {
                 auto& layout = std::get<LinearLayoutData>(child.content);
+                if (layout.style.surface.backgroundTexture) {
+                    layout.surfaceTexture = loadBitmap(layout.style.surface.backgroundTexture);
+                }
                 prepare(layout.children, interactiveNodes);
             }
         }
@@ -1630,11 +1971,23 @@ struct Window::Impl {
         const auto size = label.prepared->size;
         const float x = SDL_floorf(bounds.x + align(Alignment::Center, bounds.w, size.x));
         const float y = SDL_floorf(bounds.y + align(Alignment::Center, bounds.h, size.y));
+        if (label.prepared->shadedTexture) {
+            const SDL_FRect dst{
+                x + label.prepared->shadedOffset.x,
+                y + label.prepared->shadedOffset.y,
+                label.prepared->shadedSize.x,
+                label.prepared->shadedSize.y,
+            };
+            check(SDL_RenderTexture(renderer.get(), label.prepared->shadedTexture.get(), nullptr, &dst),
+                  "SDL_RenderTexture (shaded text)");
+            return;
+        }
         auto* text = label.prepared->text.get();
         if (label.style.shadow.a != 0) {
             check(TTF_SetTextColor(text, label.style.shadow.r, label.style.shadow.g,
                                    label.style.shadow.b, label.style.shadow.a), "TTF_SetTextColor (shadow)");
-            check(TTF_DrawRendererText(text, x, y + 1.0f), "TTF_DrawRendererText (shadow)");
+            check(TTF_DrawRendererText(text, x + label.style.shadowOffset.x, y + label.style.shadowOffset.y),
+                  "TTF_DrawRendererText (shadow)");
             check(TTF_SetTextColor(text, label.style.color.r, label.style.color.g,
                                    label.style.color.b, label.style.color.a), "TTF_SetTextColor (restore)");
         }
@@ -1701,6 +2054,22 @@ struct Window::Impl {
                           "SDL_RenderTexture (viewport)");
                 }
             }
+        }
+        if (viewport.style.onScroll && hovered == viewport.id && viewport.hint.prepared) {
+            const auto size = viewport.hint.size();
+            const float bar = std::max(1.0f, std::round(size.y / 7.0f));
+            const SDL_FRect caption{bounds.x, bounds.y + bounds.h - size.y - bar, bounds.w, size.y};
+            color({31, 21, 37, 235});
+            SDL_RenderFillRect(renderer.get(), &caption);
+            drawLabel(viewport.hint, caption);
+            const auto position = viewport.style.scrollPosition;
+            const SDL_FRect horizontal{bounds.x + position.x * bounds.w * 0.8f,
+                bounds.y + bounds.h - bar, bounds.w * 0.2f, bar};
+            const SDL_FRect vertical{bounds.x + bounds.w - bar,
+                bounds.y + (1.0f - position.y) * bounds.h * 0.8f, bar, bounds.h * 0.2f};
+            color(viewport.hint.style.color);
+            SDL_RenderFillRect(renderer.get(), &horizontal);
+            SDL_RenderFillRect(renderer.get(), &vertical);
         }
         if (viewport.style.border.a != 0) {
             color(viewport.style.border);
@@ -1953,6 +2322,59 @@ struct Window::Impl {
         drawFilledCircle(renderer.get(), thumbX, centerY, radius, thumbColor);
     }
 
+    void drawGroundedKnobShadow(float cx, float cy, float radius, Uint8 opacity)
+    {
+        const int key = std::max(8, static_cast<int>(std::lround(radius * 2.0f)));
+        auto& entry = dialShadows[key];
+        const float r = key * 0.5f;
+        const float prop = std::clamp(std::pow(r / 14.0f, 0.65f), 0.65f, 1.55f);
+        const float contactOx = 1.5f * prop;
+        const float contactOy = 3.0f * prop;
+        const float contactBlur = 1.8f * prop;
+        const float ambOx = 2.4f * prop;
+        const float ambOy = 4.6f * prop;
+        const float ambBlur = 4.2f * prop;
+        const int pad = static_cast<int>(std::ceil(ambBlur * 2.2f + std::max(ambOx, ambOy))) + 2;
+        const int texSize = key + 2 * pad;
+
+        if (!entry.texture) {
+            const float center = texSize * 0.5f;
+            std::vector<float> contactMask(static_cast<std::size_t>(texSize * texSize), 0.0f);
+            std::vector<float> ambMask(static_cast<std::size_t>(texSize * texSize), 0.0f);
+            for (int y = 0; y < texSize; ++y) {
+                for (int x = 0; x < texSize; ++x) {
+                    const float cd = std::hypot(x - (center + contactOx), y - (center + contactOy));
+                    contactMask[static_cast<std::size_t>(y * texSize + x)] = std::clamp(r + 0.5f - cd, 0.0f, 1.0f);
+                    const float ad = std::hypot(x - (center + ambOx), y - (center + ambOy));
+                    ambMask[static_cast<std::size_t>(y * texSize + x)] = std::clamp(r * 1.02f + 0.5f - ad, 0.0f, 1.0f);
+                }
+            }
+            const auto contactField = detail::blurAlphaField(contactMask, texSize, texSize, contactBlur);
+            const auto ambField = detail::blurAlphaField(ambMask, texSize, texSize, ambBlur);
+            std::vector<Uint8> rgba(static_cast<std::size_t>(texSize * texSize * 4), 0);
+            for (int i = 0; i < texSize * texSize; ++i) {
+                // Subtle natural contact (30%) + soft ambient (13%) shadow
+                const float aAmb = ambField[static_cast<std::size_t>(i)] * 0.13f;
+                const float aCon = contactField[static_cast<std::size_t>(i)] * 0.30f;
+                const float outA = std::clamp(aCon + aAmb * (1.0f - aCon), 0.0f, 1.0f);
+                rgba[static_cast<std::size_t>(i * 4 + 0)] = 10;
+                rgba[static_cast<std::size_t>(i * 4 + 1)] = 14;
+                rgba[static_cast<std::size_t>(i * 4 + 2)] = 18;
+                rgba[static_cast<std::size_t>(i * 4 + 3)] = static_cast<Uint8>(std::lround(outA * 255.0f));
+            }
+            entry.texture.reset(SDL_CreateTexture(renderer.get(), SDL_PIXELFORMAT_RGBA32,
+                                                  SDL_TEXTUREACCESS_STATIC, texSize, texSize));
+            check(entry.texture != nullptr, "SDL_CreateTexture (dial shadow)");
+            check(SDL_SetTextureBlendMode(entry.texture.get(), SDL_BLENDMODE_BLEND), "SDL_SetTextureBlendMode (dial shadow)");
+            check(SDL_UpdateTexture(entry.texture.get(), nullptr, rgba.data(), texSize * 4), "SDL_UpdateTexture (dial shadow)");
+            entry.size = {static_cast<float>(texSize), static_cast<float>(texSize)};
+        }
+
+        check(SDL_SetTextureAlphaMod(entry.texture.get(), opacity), "SDL_SetTextureAlphaMod (dial shadow)");
+        const SDL_FRect dst{cx - entry.size.x * 0.5f, cy - entry.size.y * 0.5f, entry.size.x, entry.size.y};
+        check(SDL_RenderTexture(renderer.get(), entry.texture.get(), nullptr, &dst), "SDL_RenderTexture (dial shadow)");
+    }
+
     void drawDial(const DialData& dial, SDL_FRect rawBounds)
     {
         const auto bounds = pixelBounds(rawBounds);
@@ -1966,7 +2388,8 @@ struct Window::Impl {
             check(SDL_RenderFillRect(renderer.get(), &bounds), "SDL_RenderFillRect (dial)");
         }
 
-        const float pad = hasText ? kDialTextPadding : 0.0f;
+        const float spacing = dial.style.spacingScale;
+        const float pad = hasText ? std::round(kDialTextPadding * spacing) : 0.0f;
         const float d = static_cast<float>(dial.style.size);
         const float cx = hasText ? (bounds.x + pad + d * 0.5f) : (bounds.x + bounds.w * 0.5f);
         const float cy = bounds.y + bounds.h * 0.5f;
@@ -1980,36 +2403,97 @@ struct Window::Impl {
         constexpr float sweepRad = 1.50f * pi; // 270 deg clockwise to 405 deg (bottom-right)
         constexpr float endRad = startRad + sweepRad;
 
-        drawArc(renderer.get(), cx, cy, trackInner, trackOuter, startRad, endRad, dial.style.track, false);
+        if (dial.style.enumCount < 2 && dial.style.track.a != 0)
+            drawArc(renderer.get(), cx, cy, trackInner, trackOuter, startRad, endRad, dial.style.track, false);
+
+        // Crisp radial tick marks around the 270-degree sweep
+        if (dial.style.tickCount >= 2 && dial.style.tickColor.a != 0) {
+            const int nTicks = dial.style.tickCount;
+            const float baseLen = dial.style.tickLength > 0.0f ? dial.style.tickLength : std::max(2.5f, d * 0.09f);
+            const float tickInner = outerR - baseLen * 0.35f;
+            const float tickW = std::max(1.0f, 1.05f * spacing);
+            for (int i = 0; i < nTicks; ++i) {
+                const float frac = static_cast<float>(i) / static_cast<float>(nTicks - 1);
+                const float angle = startRad + frac * sweepRad;
+                const bool major = (i == 0 || i == nTicks - 1 || i == (nTicks - 1) / 2 || (nTicks >= 20 && i % 4 == 0));
+                const float len = major ? baseLen * 1.25f : baseLen * 0.82f;
+                const float r0 = tickInner;
+                const float r1 = tickInner + len;
+                const float cs = std::cos(angle);
+                const float sn = std::sin(angle);
+                SDL_Color tc = dial.style.tickColor;
+                if (!major) tc.a = static_cast<Uint8>(tc.a * 0.72f);
+                drawThickLine(renderer.get(), cx + cs * r0, cy + sn * r0,
+                              cx + cs * r1, cy + sn * r1, major ? tickW * 1.15f : tickW * 0.85f, tc);
+            }
+        }
 
         // Active value arc (unipolar or bipolar from 12 o'clock)
         const float clamped = std::clamp(dial.value, dial.minValue, dial.maxValue);
         const float t = (clamped - dial.minValue) / (dial.maxValue - dial.minValue);
         const float valueRad = startRad + t * sweepRad;
         const auto activeColor = isPressed ? detail::lighten(dial.style.activeTrack, 0.14f) : dial.style.activeTrack;
-        if (dial.style.bipolar) {
+        if (dial.style.enumCount >= 2) {
+            const int last = dial.style.enumCount - 1;
+            const int selected = static_cast<int>(std::round(t * last));
+            const float radius = (trackInner + trackOuter) * 0.5f;
+            for (int i = 0; i <= last; ++i) {
+                const float angle = startRad + sweepRad * i / last;
+                drawFilledCircle(renderer.get(), cx + radius * std::cos(angle), cy + radius * std::sin(angle),
+                                 arcW * 0.5f, i == selected ? activeColor : dial.style.track);
+            }
+        } else if (activeColor.a != 0 && dial.style.bipolar) {
             const float midRad = startRad + 0.5f * sweepRad;
             if (std::abs(valueRad - midRad) > 0.005f) {
                 drawArc(renderer.get(), cx, cy, trackInner, trackOuter,
                         std::min(midRad, valueRad), std::max(midRad, valueRad), activeColor, false);
             }
-        } else if (t > 0.002f) {
+        } else if (activeColor.a != 0 && t > 0.002f) {
             drawArc(renderer.get(), cx, cy, trackInner, trackOuter, startRad, valueRad, activeColor, false);
         }
 
-        if (dial.style.knob.a != 0) {
-            const float knobR = std::max(4.0f, trackInner - 1.5f);
-            drawFilledCircle(renderer.get(), cx, cy, knobR, dial.style.knob);
+        if (dial.knobTexture) {
+            const float r = std::max(1.0f, dial.style.tickCount >= 2 && dial.style.track.a == 0
+                                               ? (outerR - std::max(2.0f, (dial.style.tickLength > 0.0f ? dial.style.tickLength : d * 0.09f) * 0.55f))
+                                               : (trackInner - 1.0f));
+            if (dial.style.groundedShadow) {
+                drawGroundedKnobShadow(cx, cy, r, dial.style.knobOpacity);
+            }
+            const auto size = dial.knobTexture->size();
+            const detail::ImagePlacement placement{{0, 0, size.x, size.y}, {cx - r, cy - r, 2 * r, 2 * r}};
+            if (dial.knobTexture->draw(renderer.get(), placement, ImageSampling::Antialias,
+                                       deferBitmapBuilds, 270.0 * t - 135.0, dial.style.knobOpacity)) {
+                needsBitmapRefine = true;
+            }
+        } else {
+            if (dial.style.knob.a != 0) {
+                const float knobR = std::max(4.0f, trackInner - 1.5f);
+                drawFilledCircle(renderer.get(), cx, cy, knobR, dial.style.knob);
+            }
+
+            const auto needleColor = (isHovered || isPressed) ? dial.style.indicatorHovered : dial.style.indicator;
+            const float cs = std::cos(valueRad);
+            const float sn = std::sin(valueRad);
+            const float needleLen = trackOuter - 0.5f;
+            const float needleStart = needleLen * 0.45f;
+            drawThickLine(renderer.get(), cx + cs * needleStart, cy + sn * needleStart,
+                          cx + cs * needleLen, cy + sn * needleLen,
+                          std::max(1.5f, arcW * 0.72f), needleColor);
         }
 
-        const auto needleColor = (isHovered || isPressed) ? dial.style.indicatorHovered : dial.style.indicator;
-        const float cs = std::cos(valueRad);
-        const float sn = std::sin(valueRad);
-        const float needleLen = trackOuter - 0.5f;
-        const float needleStart = needleLen * 0.45f;
-        drawThickLine(renderer.get(), cx + cs * needleStart, cy + sn * needleStart,
-                      cx + cs * needleLen, cy + sn * needleLen,
-                      std::max(1.5f, arcW * 0.72f), needleColor);
+        if (dial.style.clickToggle) {
+            const bool isOn = t > 0.005f;
+            const float ledY = cy + outerR - std::max(1.0f, arcW * 0.45f);
+            const float ledR = std::max(1.8f, 2.1f * spacing);
+            if (isOn) {
+                SDL_Color halo = activeColor;
+                halo.a = 90;
+                drawFilledCircle(renderer.get(), cx, ledY, ledR * 1.65f, halo);
+                drawFilledCircle(renderer.get(), cx, ledY, ledR, activeColor);
+            } else {
+                drawFilledCircle(renderer.get(), cx, ledY, ledR * 0.9f, SDL_Color{76, 62, 86, 170});
+            }
+        }
 
         const auto lineColor = (isFocused || isPressed) ? dial.style.focus : dial.style.border;
         const bool editing = dialEditor && dialEditor->id == dial.id;
@@ -2022,11 +2506,11 @@ struct Window::Impl {
             return;
         }
 
-        const float textX = bounds.x + pad + d + kDialTextGap;
+        const float textX = bounds.x + pad + d + std::round(kDialTextGap * spacing);
         const float textW = std::max(0.0f, bounds.x + bounds.w - pad - textX);
         const float labelH = dial.label.size().y;
         const float valueH = dial.valueLabel.size().y;
-        const float textH = labelH + valueH + 4.0f;
+        const float textH = labelH + valueH + 4.0f * spacing;
         const float labelY = SDL_floorf(bounds.y + align(Alignment::Center, bounds.h, textH));
         const float valueY = labelY + labelH + 1.0f;
         const SDL_Rect clip{static_cast<int>(textX), static_cast<int>(bounds.y),
@@ -2130,6 +2614,22 @@ struct Window::Impl {
                 if (button->id == hovered) {
                     fill = button->id == pointerPressed ? button->style.pressed : button->style.hovered;
                 }
+                if (button->style.onReorder && !pointerPressed.empty()) {
+                    if (auto* src = findInteractive(focusables, pointerPressed)) {
+                        const auto* drag = std::get_if<ButtonData>(&src->content);
+                        if (drag && drag->style.onReorder && drag->style.reorderGroup == button->style.reorderGroup) {
+                            if (drag->id == button->id) fill = button->style.pressed;
+                            else if (reorderTarget(*drag, reorderPoint) == button->id) {
+                                fill = button->style.hovered;
+                                if (button->style.reorderBounds) {
+                                    const auto rect = pixelBounds(button->style.reorderBounds());
+                                    color(button->style.leadingIcon.tint);
+                                    check(SDL_RenderRect(renderer.get(), &rect), "SDL_RenderRect (drop target)");
+                                }
+                            } else fill = button->style.background;
+                        }
+                    }
+                }
                 if (button->id == focused) {
                     const SDL_FRect border{bounds.x - 3, bounds.y - 3, bounds.w + 6, bounds.h + 6};
                     color(button->style.focus);
@@ -2163,7 +2663,39 @@ struct Window::Impl {
             } else if (std::holds_alternative<DialogData>(child.content)) {
                 // Painted in topmost overlay pass
             } else {
-                paint(std::get<LinearLayoutData>(child.content).children);
+                const auto& layout = std::get<LinearLayoutData>(child.content);
+                if (layout.surfaceTexture) {
+                    const auto rect = pixelBounds(child.bounds);
+                    const auto size = layout.surfaceTexture->size();
+                    const detail::ImagePlacement placement{{0, 0, size.x, size.y}, rect};
+                    if (layout.surfaceTexture->draw(renderer.get(), placement, ImageSampling::Antialias,
+                                                    deferBitmapBuilds)) {
+                        needsBitmapRefine = true;
+                    }
+                } else if (layout.style.surface.background.a) {
+                    const auto& surface = layout.style.surface;
+                    const auto rect = pixelBounds(child.bounds);
+                    const int radius = std::clamp(surface.cornerRadius, 0, static_cast<int>(std::min(rect.w, rect.h) / 2));
+                    color(surface.background);
+                    if (!radius) {
+                        check(SDL_RenderFillRect(renderer.get(), &rect), "SDL_RenderFillRect (layout)");
+                    } else {
+                        // Non-overlapping spans preserve translucency at rounded corners.
+                        const float r = static_cast<float>(radius);
+                        std::vector<SDL_FRect> spans;
+                        spans.reserve(2 * radius + 1);
+                        spans.push_back({rect.x, rect.y + r, rect.w, rect.h - 2 * r});
+                        for (int i = 0; i < radius; ++i) {
+                            const float y = r - i - 0.5f;
+                            const float dx = std::round(r - std::sqrt(r * r - y * y));
+                            spans.push_back({rect.x + dx, rect.y + i, rect.w - 2 * dx, 1});
+                            spans.push_back({rect.x + dx, rect.y + rect.h - i - 1, rect.w - 2 * dx, 1});
+                        }
+                        check(SDL_RenderFillRects(renderer.get(), spans.data(), static_cast<int>(spans.size())),
+                              "SDL_RenderFillRects (rounded layout)");
+                    }
+                }
+                paint(layout.children);
             }
         }
     }
@@ -2602,14 +3134,14 @@ struct Window::Impl {
 
     void releaseScrubCursor()
     {
+        if (scrubMouseCaptured) {
+            SDL_CaptureMouse(false);
+            scrubMouseCaptured = false;
+        }
         if (!scrubCursorHidden) return;
         if (scrubRelativeMode) {
             SDL_SetWindowRelativeMouseMode(window.get(), false);
             scrubRelativeMode = false;
-        }
-        if (scrubMouseCaptured) {
-            SDL_CaptureMouse(false);
-            scrubMouseCaptured = false;
         }
         if (SDL_GetMouseFocus() == window.get()) {
             SDL_WarpMouseInWindow(window.get(), scrubGrabWindowX, scrubGrabWindowY);
@@ -2790,6 +3322,20 @@ struct Window::Impl {
 
     void handleWheel(const SDL_MouseWheelEvent& wheel)
     {
+        SDL_Event event{};
+        event.wheel = wheel;
+        check(SDL_ConvertEventToRenderCoordinates(renderer.get(), &event), "Wheel coordinates");
+        const auto hit = interactiveAt(event.wheel.mouse_x, event.wheel.mouse_y);
+        if (const auto* target = findInteractive(focusables, hit)) {
+            if (const auto* view = std::get_if<ViewportData>(&target->content); view && view->style.onScroll) {
+                const float sign = wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.0f : 1.0f;
+                hovered = hit;
+                if (shiftHeld() && wheel.x == 0) view->style.onScroll(sign * wheel.y, 0);
+                else view->style.onScroll(sign * wheel.x, sign * wheel.y);
+                redraw = true;
+                return;
+            }
+        }
         if (wheel.y == 0.0f) return;
         const auto targetId = !hovered.empty() ? hovered : focused;
         auto* node = findInteractive(focusables, targetId);
@@ -2971,7 +3517,12 @@ struct Window::Impl {
         const float x = motion ? event.motion.x : event.button.x;
         const float y = motion ? event.motion.y : event.button.y;
         const bool scrubbing = motion && scrubCursorHidden;
-        const auto hit = scrubbing ? pointerPressed : interactiveAt(x, y);
+        const bool draggingViewport = motion && !pointerPressed.empty() && [&] {
+            const auto* pressedNode = findInteractive(focusables, pointerPressed);
+            const auto* view = pressedNode ? std::get_if<ViewportData>(&pressedNode->content) : nullptr;
+            return view && (view->style.onScroll || view->style.onPointer);
+        }();
+        const auto hit = (scrubbing || draggingViewport) ? pointerPressed : interactiveAt(x, y);
         int nextSegment = -1;
         if (!scrubbing) {
             if (const auto* hitNode = findInteractive(focusables, hit)) {
@@ -2981,10 +3532,19 @@ struct Window::Impl {
             }
         }
         if (hovered != hit || hoveredSegment != nextSegment) {
+            const bool enteredNew = hovered != hit;
             hovered = hit;
             hoveredSegment = nextSegment;
             syncHoverCursor();
             redraw = true;
+            if (enteredNew && !scrubbing && pointerPressed.empty() && !activeDialog) {
+                if (const auto* hitNode = findInteractive(focusables, hit)) {
+                    if (const auto* btn = std::get_if<ButtonData>(&hitNode->content); btn && btn->style.onHover) {
+                        const auto onHover = btn->style.onHover;
+                        onHover();
+                    }
+                }
+            }
         }
         if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
             if (activeDialog && event.button.button == SDL_BUTTON_LEFT) {
@@ -2998,18 +3558,33 @@ struct Window::Impl {
             }
             auto* node = findInteractive(focusables, hit);
             const auto* field = node ? std::get_if<TextFieldData>(&node->content) : nullptr;
+            const auto* viewport = node ? std::get_if<ViewportData>(&node->content) : nullptr;
             const bool middle = event.button.button == SDL_BUTTON_MIDDLE;
             if (middle && (!node || !(std::holds_alternative<DialData>(node->content) ||
-                                     (field && field->integerRange)))) return;
+                                     (field && field->integerRange) ||
+                                     (viewport && viewport->style.onScroll)))) return;
+            reorderPoint = {x, y};
             pointerPressed = hit;
             pointerButton = event.button.button;
             const bool integerField = field && field->integerRange;
             if (!integerField) setFocus(hit);
             if (node) {
-                if (const auto* slider = std::get_if<SliderData>(&node->content)) {
+                if (viewport && viewport->style.onPointer && event.button.button == SDL_BUTTON_LEFT) {
+                    const auto b = pixelBounds(node->bounds);
+                    const float u = b.w > 0.0f ? std::clamp((x - b.x) / b.w, 0.0f, 1.0f) : 0.0f;
+                    const float v = b.h > 0.0f ? std::clamp((y - b.y) / b.h, 0.0f, 1.0f) : 0.0f;
+                    if (!embedded) scrubMouseCaptured = SDL_CaptureMouse(true);
+                    const auto onPointer = viewport->style.onPointer;
+                    onPointer(u, v, 0);
+                } else if (viewport && viewport->style.onScroll) {
+                    scrubLast = {x, y};
+                    if (!embedded) scrubMouseCaptured = SDL_CaptureMouse(true);
+                } else if (const auto* slider = std::get_if<SliderData>(&node->content)) {
                     updateSliderValue(*slider, sliderValueFromX(*slider, pixelBounds(node->bounds), x));
                 } else if (const auto* dial = std::get_if<DialData>(&node->content)) {
-                    const float readoutX = pixelBounds(node->bounds).x + dial->style.size + kDialTextPadding + kDialTextGap;
+                    const float readoutX = pixelBounds(node->bounds).x + dial->style.size +
+                        std::round(kDialTextPadding * dial->style.spacingScale) +
+                        std::round(kDialTextGap * dial->style.spacingScale);
                     const bool overReadout = dial->valueLabel.prepared && x >= readoutX;
                     if (!middle && !overReadout && event.button.clicks >= 2 && dial->style.hasDefaultValue) {
                         finishDialEdit(false);
@@ -3039,8 +3614,30 @@ struct Window::Impl {
             redraw = true;
         } else if (motion && !pointerPressed.empty()) {
             if (auto* node = findInteractive(focusables, pointerPressed)) {
+                if (const auto* button = std::get_if<ButtonData>(&node->content); button && button->style.onReorder) {
+                    reorderPoint = {x, y};
+                    redraw = true;
+                    return;
+                }
                 const bool fine = shiftHeld();
-                if (const auto* slider = std::get_if<SliderData>(&node->content)) {
+                if (const auto* viewport = std::get_if<ViewportData>(&node->content); viewport && viewport->style.onPointer && pointerButton == SDL_BUTTON_LEFT) {
+                    const auto b = pixelBounds(node->bounds);
+                    const float u = b.w > 0.0f ? std::clamp((x - b.x) / b.w, 0.0f, 1.0f) : 0.0f;
+                    const float v = b.h > 0.0f ? std::clamp((y - b.y) / b.h, 0.0f, 1.0f) : 0.0f;
+                    const auto onPointer = viewport->style.onPointer;
+                    onPointer(u, v, 1);
+                    redraw = true;
+                } else if (const auto* viewport = std::get_if<ViewportData>(&node->content); viewport && viewport->style.onScroll) {
+                    const float dx = x - scrubLast.x;
+                    const float dy = scrubLast.y - y;
+                    scrubLast = {x, y};
+                    if (dx != 0.0f || dy != 0.0f) {
+                        const float scale = (fine ? 0.2f : 1.0f) / 4.0f;
+                        const auto onScroll = viewport->style.onScroll;
+                        onScroll(dx * scale, dy * scale);
+                        redraw = true;
+                    }
+                } else if (const auto* slider = std::get_if<SliderData>(&node->content)) {
                     updateSliderValue(*slider, sliderValueFromX(*slider, pixelBounds(node->bounds), x));
                 } else if (const auto* dial = std::get_if<DialData>(&node->content)) {
                     float delta = 0.0f;
@@ -3098,9 +3695,47 @@ struct Window::Impl {
             pointerButton = 0;
             const auto pressed = std::exchange(pointerPressed, {});
             redraw = redraw || !pressed.empty();
-            if (event.button.button != SDL_BUTTON_LEFT || wasScrub || pressed.empty() || pressed != hit) return;
+            if (event.button.button != SDL_BUTTON_LEFT || wasScrub || pressed.empty()) return;
+            if (const auto* node = findInteractive(focusables, pressed)) {
+                if (const auto* viewport = std::get_if<ViewportData>(&node->content); viewport && viewport->style.onPointer) {
+                    const auto b = pixelBounds(node->bounds);
+                    const float u = b.w > 0.0f ? std::clamp((x - b.x) / b.w, 0.0f, 1.0f) : 0.0f;
+                    const float v = b.h > 0.0f ? std::clamp((y - b.y) / b.h, 0.0f, 1.0f) : 0.0f;
+                    const auto onPointer = viewport->style.onPointer;
+                    onPointer(u, v, 2);
+                    return;
+                }
+                if (const auto* button = std::get_if<ButtonData>(&node->content); button && button->style.onReorder) {
+                    const auto target = reorderTarget(*button, {x, y});
+                    if (target != pressed) {
+                        auto commit = button->style.onReorder;
+                        commit(target);
+                    }
+                    return;
+                }
+            }
+            if (pressed != hit) return;
             if (const auto* node = findInteractive(focusables, hit)) {
                 if (const auto* dial = std::get_if<DialData>(&node->content)) {
+                    const auto b = pixelBounds(node->bounds);
+                    const float readoutX = b.x + static_cast<float>(dial->style.size) +
+                        std::round(kDialTextPadding * dial->style.spacingScale) +
+                        std::round(kDialTextGap * dial->style.spacingScale);
+                    const bool overReadout = dial->valueLabel.prepared && x >= readoutX;
+                    if (dial->style.clickToggle && !overReadout) {
+                        const float offThresh = dial->minValue + (dial->maxValue - dial->minValue) * 0.005f;
+                        if (dial->value > offThresh) {
+                            dialToggleMemory[dial->id] = dial->value;
+                            updateDialValue(*dial, dial->minValue);
+                        } else {
+                            auto it = dialToggleMemory.find(dial->id);
+                            const float restored = (it != dialToggleMemory.end() && it->second > offThresh)
+                                ? it->second
+                                : std::clamp(dial->style.clickToggleRestore, dial->minValue, dial->maxValue);
+                            updateDialValue(*dial, restored);
+                        }
+                        return;
+                    }
                     startDialEdit(*dial);
                     return;
                 }
@@ -3205,13 +3840,17 @@ struct Window::Impl {
     WindowOptions options;
     std::unique_ptr<SDL_Window, SdlWindowDeleter> window;
     Resource<SDL_Cursor, SDL_DestroyCursor> scrubHoverCursor;
+    Resource<SDL_Cursor, SDL_DestroyCursor> scrollHoverCursor;
+    Resource<SDL_Cursor, SDL_DestroyCursor> ewHoverCursor;
     Resource<SDL_Renderer, SDL_DestroyRenderer> renderer;
     std::map<FontKey, Typeface> fonts;
     Resource<TTF_TextEngine, TTF_DestroyRendererTextEngine> textEngine;
-    std::map<std::tuple<std::string, FontKey, Uint8, Uint8, Uint8, Uint8>,
+    std::map<std::tuple<std::string, FontKey, Uint8, Uint8, Uint8, Uint8, std::uint64_t>,
              std::weak_ptr<const PreparedText>> labels;
     std::vector<CachedIcon> icons;
     std::vector<CachedBitmap> bitmaps;
+    std::map<int, SvgTexture> dialShadows;
+    std::map<std::string, float> dialToggleMemory;
     std::vector<Node> nodes;
     std::vector<Node*> focusables;
     DialogData* activeDialog = nullptr;
@@ -3226,6 +3865,26 @@ struct Window::Impl {
     int hoveredSegment = -1;
     std::string focused;
     std::string pointerPressed;
+    SDL_FPoint reorderPoint{};
+
+    std::string reorderTarget(const ButtonData& source, SDL_FPoint point) const
+    {
+        std::string target = source.id;
+        float distance = 1e9f;
+        for (const auto* node : focusables) {
+            const auto* button = std::get_if<ButtonData>(&node->content);
+            if (!button || !button->style.onReorder || button->style.reorderGroup != source.style.reorderGroup) continue;
+            const auto rect = button->style.reorderBounds ? button->style.reorderBounds() : node->bounds;
+            const float dx = point.x - std::clamp(point.x, rect.x, rect.x + rect.w);
+            const float dy = point.y - std::clamp(point.y, rect.y, rect.y + rect.h);
+            const float d = dx * dx + dy * dy;
+            if (d < distance) {
+                distance = d;
+                target = button->id;
+            }
+        }
+        return target;
+    }
     Uint8 pointerButton = 0;
     SDL_FPoint scrubLast{};
     double scrubValue = 0.0;

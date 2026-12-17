@@ -28,7 +28,7 @@ public:
     SDL_FPoint size() const;
     // Returns true when deferBuild used an approximate cached level that should be refined once idle.
     bool draw(SDL_Renderer* renderer, const ImagePlacement& placement, ImageSampling sampling,
-              bool deferBuild = false);
+              bool deferBuild = false, double degrees = 0, Uint8 opacity = 255);
 
 private:
     struct CachedTexture {
